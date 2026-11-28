@@ -475,6 +475,7 @@ class KimiDeltaAttention(nnx.Module):
       matmul_precision: str = "default",
       *,
       rngs: nnx.Rngs,
+      kda_backend: str = "jax",
   ):
     """Initializes KimiDeltaAttention module.
 
@@ -501,8 +502,12 @@ class KimiDeltaAttention(nnx.Module):
       shard_mode: Sharding mode (AUTO or EXPLICIT).
       matmul_precision: Matrix multiplication precision string.
       rngs: Flax NNX random number generators.
+      kda_backend: Train/prefill core (jax or cudnn); config.kda_backend takes precedence.
     """
     self.config = config
+    self.kda_backend = getattr(config, "kda_backend", kda_backend)
+    if self.kda_backend not in ("jax", "cudnn"):
+      raise ValueError("kda_backend must be jax or cudnn")
     if config is not None:
       self.hidden_size = config.emb_dim
       self.num_heads = config.num_query_heads
@@ -775,6 +780,18 @@ class KimiDeltaAttention(nnx.Module):
           value=v,
           g=g,
           beta=beta,
+          initial_state=recurrent_state,
+          compute_dtype=self.compute_dtype,
+      )
+    elif self.kda_backend == "cudnn":
+      from maxtext.layers.kda_cudnn import cudnn_chunk_kimi_delta_rule
+
+      o, next_rec_state = cudnn_chunk_kimi_delta_rule(
+          q,
+          k,
+          v,
+          g,
+          beta,
           initial_state=recurrent_state,
           compute_dtype=self.compute_dtype,
       )
