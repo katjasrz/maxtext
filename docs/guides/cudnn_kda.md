@@ -10,7 +10,7 @@ Use a CUDA environment with cuDNN Frontend exposing
 `cudnn.linear_attention.jax_api.kimi_delta_attention`. The GPU integration was
 qualified on GB200 with cuDNN Frontend 1.34.0 at commit
 [`eabae08`](https://github.com/NVIDIA/cudnn-frontend/tree/eabae08429514410be495b13ced65ec174f8b5e8),
-CuTe DSL 4.8.1, and CUDA JAX 0.11.2.dev20260904 with jaxlib 0.11.2.dev20261013.
+CuTe DSL 4.8.1, and the CUDA JAX image pinned in the two-node example below.
 Install the optional dependencies in the GPU runtime. The native backend loads
 without cuDNN Frontend.
 
@@ -33,10 +33,49 @@ invocation takes tensors from one GPU. The GB200 qualification used the bundled
 bridge patch with Frontend `eabae08`.
 [Download the Frontend bridge patch](patches/cudnn-fe-multinode.patch).
 
-Run the following command from the MaxText root to apply the patch to a separate
-cuDNN Frontend checkout at `eabae08`. Then install the patched Frontend Python
-package in the GPU runtime on each node.
+## Two-node GB200 smoke test
+
+This example uses Slurm with Pyxis, two GB200 nodes with four GPUs each, and a
+shared filesystem. It runs five optimizer steps on the 53M-parameter synthetic
+Kimi-K3 proxy with a sequence length of 1,024 and a global batch of eight.
+[Slurm script](examples/cudnn_kda_gb200.sbatch) · [Model config](examples/cudnn_kda_gb200.json)
+
+### Prepare the patched Frontend
+
+From the MaxText root, choose a work directory that both nodes can mount. Clone
+Frontend into it, check out the qualified revision and apply the bundled patch.
 
 ```sh
-git -C /path/to/cudnn-frontend apply "$PWD/docs/guides/patches/cudnn-fe-multinode.patch"
+KDA_WORK_DIR=/absolute/path/on/shared/storage/kda-gb200
+mkdir -p "$KDA_WORK_DIR"
+git clone https://github.com/NVIDIA/cudnn-frontend.git "$KDA_WORK_DIR/cudnn-frontend"
+git -C "$KDA_WORK_DIR/cudnn-frontend" switch --detach eabae08429514410be495b13ced65ec174f8b5e8
+git -C "$KDA_WORK_DIR/cudnn-frontend" apply "$PWD/docs/guides/patches/cudnn-fe-multinode.patch"
 ```
+
+The batch job builds Frontend on the first node inside the pinned NVIDIA JAX
+image. It uses `CMAKE_BUILD_PARALLEL_LEVEL=8` and
+`python3 -m pip install --target` to install the patched source and its pinned
+Python dependencies into `job-<id>/frontend` on shared storage. Both ranks put
+that directory first on `PYTHONPATH` and use JAX and CUDA from the image. The
+build node needs access to the pip package index and CMake source dependencies.
+
+### Launch and verify
+
+Submit from the MaxText root with your Slurm account and GB200 partition.
+
+```sh
+sbatch --account=YOUR_ACCOUNT --partition=gb200 \
+  docs/guides/examples/cudnn_kda_gb200.sbatch "$KDA_WORK_DIR"
+```
+
+The script starts one JAX process per node. The first allocated host serves as
+the coordinator, and each rank exposes its four local GPUs. The config uses
+`num_slices=1`, `ici_tensor_parallelism=4`, `ici_data_parallelism=2`,
+`ici_fsdp_parallelism=1`, and `dcn_data_parallelism=1`. Each tensor group stays
+within a node. Data parallelism spans the two nodes.
+
+In `$KDA_WORK_DIR/job-<id>/`, `frontend-install.log` records the build. Each
+`train-<rank>.log` should report JAX topology `(2, 4, 8)` and the imported
+`jax_api.py` path under `job-<id>/frontend`. Check that both
+`metrics-<rank>.jsonl` files contain finite losses for steps 0 through 4.
