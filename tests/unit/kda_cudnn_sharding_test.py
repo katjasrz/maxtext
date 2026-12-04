@@ -119,6 +119,20 @@ class CuDNNKDAShardingTest(unittest.TestCase):
         with jax.set_mesh(mesh), self.assertRaisesRegex(error, message):
           cudnn_chunk_kimi_delta_rule(q, q, q, q, q[..., 0])
 
+  def test_requires_named_mesh_covering_all_devices(self):
+    q = jnp.zeros((2, 3, 8, 64))
+    with self.assertRaisesRegex(NotImplementedError, "active named tensor mesh"):
+      cudnn_chunk_kimi_delta_rule(q, q, q, q, q[..., 0])
+
+    devices = np.array(jax.devices())
+    with jax.set_mesh(Mesh(devices, ("data",))), self.assertRaisesRegex(NotImplementedError, "active named tensor mesh"):
+      cudnn_chunk_kimi_delta_rule(q, q, q, q, q[..., 0])
+    with (
+        jax.set_mesh(Mesh(devices[:4], ("tensor",))),
+        self.assertRaisesRegex(NotImplementedError, "mesh covering all GPUs"),
+    ):
+      cudnn_chunk_kimi_delta_rule(q, q, q, q, q[..., 0])
+
 
 if __name__ == "__main__":
   unittest.main()

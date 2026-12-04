@@ -5033,6 +5033,16 @@ class MaxTextConfig(
     return self
 
   @model_validator(mode="after")
+  def validate_cudnn_kda(self) -> "MaxTextConfig":
+    """Checks the cuDNN KDA options before model construction."""
+    if self.kda_backend == "cudnn":
+      if self.kda_compute_dtype != "bfloat16":
+        raise ValueError("kda_backend=cudnn requires kda_compute_dtype=bfloat16.")
+      if self.packing:
+        raise ValueError("kda_backend=cudnn requires packing=False.")
+    return self
+
+  @model_validator(mode="after")
   def set_derived_and_validate_values(self) -> "MaxTextConfig":
     """
     Computes all derived values and runs all cross-field validations after initial parsing.
