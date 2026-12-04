@@ -300,6 +300,11 @@ class KimiK3DecoderLayer(nnx.Module):
             "Kimi-K3 autoregressive decode is not supported yet: KDA recurrent/conv state is not "
             "cached between steps, so each decode step would silently restart from zero state."
         )
+      if previous_chunk is not None:
+        raise NotImplementedError(
+            "Kimi-K3 chunked prefill is not supported yet: KDA recurrent/conv state is not carried over "
+            "from the previous chunk, so each chunk would silently restart from zero state."
+        )
       # KDA does not take segment ids: packed inputs would leak state across documents, which
       # the config validator rejects (packing=True with decoder_block=kimi_linear).
       attn_out, _, _ = self.self_attention(normed_attn_in, model_mode=model_mode)
