@@ -41,6 +41,7 @@ from flax import nnx
 import jax
 from jax import lax
 import jax.numpy as jnp
+from jax.sharding import Mesh
 
 from maxtext.common.common_types import (
     Array,
@@ -476,6 +477,7 @@ class KimiDeltaAttention(nnx.Module):
       *,
       rngs: nnx.Rngs,
       kda_backend: str = "jax",
+      mesh: Optional[Mesh] = None,
   ):
     """Initializes KimiDeltaAttention module.
 
@@ -503,8 +505,11 @@ class KimiDeltaAttention(nnx.Module):
       matmul_precision: Matrix multiplication precision string.
       rngs: Flax NNX random number generators.
       kda_backend: Train/prefill core (jax or cudnn); config.kda_backend takes precedence.
+      mesh: Device mesh for the multi-GPU cuDNN core when no `jax.set_mesh` context is
+        active (MaxEngine enters its mesh with `with mesh:`).
     """
     self.config = config
+    self.mesh = mesh
     self.kda_backend = getattr(config, "kda_backend", kda_backend)
     if self.kda_backend not in ("jax", "cudnn"):
       raise ValueError("kda_backend must be jax or cudnn")
@@ -784,7 +789,7 @@ class KimiDeltaAttention(nnx.Module):
           compute_dtype=self.compute_dtype,
       )
     elif self.kda_backend == "cudnn":
-      from maxtext.layers.kda_cudnn import cudnn_chunk_kimi_delta_rule
+      from maxtext.layers.kda_cudnn import cudnn_chunk_kimi_delta_rule  # pylint: disable=import-outside-toplevel
 
       o, next_rec_state = cudnn_chunk_kimi_delta_rule(
           q,
@@ -795,6 +800,7 @@ class KimiDeltaAttention(nnx.Module):
           initial_state=recurrent_state,
           output_final_state=output_final_state,
           compute_dtype=self.compute_dtype,
+          mesh=self.mesh,
       )
     else:
       o, next_rec_state = jax_chunk_kimi_delta_rule(

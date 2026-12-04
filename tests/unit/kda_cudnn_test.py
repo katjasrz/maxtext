@@ -25,19 +25,18 @@ import pytest
 
 from maxtext.layers.kda_cudnn import cudnn_chunk_kimi_delta_rule
 
-
 pytestmark = pytest.mark.cpu_only
 _FRONTEND_MODULE = "cudnn.linear_attention.jax_api"
 
 
-@pytest.fixture
-def local_inputs(monkeypatch):
+@pytest.fixture(name="local_inputs")
+def _local_inputs(monkeypatch):
   monkeypatch.setattr(jax, "device_count", lambda: 1)
   monkeypatch.setitem(sys.modules, _FRONTEND_MODULE, None)
   query = jnp.arange(2 * 3 * 2 * 64, dtype=jnp.float32).reshape(2, 3, 2, 64) / 16
   value = jnp.arange(2 * 3 * 2 * 128, dtype=jnp.float32).reshape(2, 3, 2, 128) / 8
   beta = jnp.arange(2 * 3 * 2, dtype=jnp.float32).reshape(2, 3, 2) / 16
-  return dict(query=query, key=-query, value=value, g=-query / 2, beta=beta)
+  return {"query": query, "key": -query, "value": value, "g": -query / 2, "beta": beta}
 
 
 @pytest.mark.parametrize(
@@ -66,6 +65,18 @@ def test_rejects_non_bf16_compute_before_loading_frontend(local_inputs):
 def test_missing_frontend_has_actionable_error(local_inputs):
   with pytest.raises(ImportError, match="kda_backend=cudnn requires cuDNN Frontend"):
     cudnn_chunk_kimi_delta_rule(**local_inputs)
+
+
+def test_final_state_is_opt_in(local_inputs, monkeypatch):
+  packed_output = local_inputs["value"].reshape(6, 2, 128).astype(jnp.bfloat16)
+  frontend = types.ModuleType(_FRONTEND_MODULE)
+  frontend.kimi_delta_attention = mock.Mock(return_value=(packed_output, None))
+  monkeypatch.setitem(sys.modules, _FRONTEND_MODULE, frontend)
+
+  _, final_state = cudnn_chunk_kimi_delta_rule(**local_inputs)
+
+  assert frontend.kimi_delta_attention.call_args.kwargs["output_final_state"] is False
+  assert final_state is None
 
 
 @pytest.mark.parametrize("output_final_state", (False, True))
