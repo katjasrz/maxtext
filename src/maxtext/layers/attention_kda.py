@@ -793,6 +793,7 @@ class KimiDeltaAttention(nnx.Module):
           g,
           beta,
           initial_state=recurrent_state,
+          output_final_state=output_final_state,
           compute_dtype=self.compute_dtype,
       )
     else:
