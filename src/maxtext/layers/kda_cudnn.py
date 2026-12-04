@@ -19,8 +19,14 @@ cuDNN owns the JAX custom call and reverse-mode derivative. No host callbacks
 or tensor framework conversions are used. Autoregressive decoding stays in JAX.
 """
 
+import math
+
 import jax
 import jax.numpy as jnp
+
+
+# Match MaxText's default activation_batch_attn axis order.
+_BATCH_MESH_AXES = ("data", "fsdp", "fsdp_transpose", "expert")
 
 
 def _local_cudnn_chunk(query, key, value, g, beta, initial_state, compute_dtype, output_final_state):
@@ -82,7 +88,8 @@ def cudnn_chunk_kimi_delta_rule(
   The sequence and head-channel dimensions remain local and complete. An explicit
   shard_map keeps the opaque FE custom call from gathering the global tensors on
   every GPU. Its reverse-mode transform also runs the FE backward per local head.
-  Tensor parallelism partitions heads; data parallelism partitions batch rows.
+  Tensor parallelism partitions heads. Data, FSDP, and expert mesh axes
+  partition batch rows.
   Sequence/channel parallelism remains unsupported.
   """
   if jax.device_count() == 1:
@@ -90,19 +97,24 @@ def cudnn_chunk_kimi_delta_rule(
   mesh = jax.sharding.get_abstract_mesh()
   if mesh.empty or "tensor" not in mesh.shape:
     raise NotImplementedError("Multi-GPU cuDNN KDA requires an active named tensor mesh")
-  if any(size != 1 for axis, size in mesh.shape.items() if axis not in ("tensor", "data")):
-    raise NotImplementedError("cuDNN KDA supports data and tensor mesh axes only")
-  if mesh.size != jax.device_count() or mesh.shape["tensor"] not in (1, 2, 4):
-    raise NotImplementedError("cuDNN KDA requires a tensor mesh of size 1/2/4 covering all GPUs with the data axis")
+  unsupported_axes = tuple(
+      axis for axis, size in mesh.shape.items() if size != 1 and axis not in ("tensor", *_BATCH_MESH_AXES)
+  )
+  if unsupported_axes:
+    raise NotImplementedError(f"cuDNN KDA does not support sharding over mesh axes {unsupported_axes}")
+  if mesh.size != jax.device_count():
+    raise NotImplementedError("cuDNN KDA requires a mesh covering all GPUs")
   if query.shape[2] % mesh.shape["tensor"]:
     raise ValueError("KDA heads must divide evenly across the tensor mesh")
-  data_axis = "data" if "data" in mesh.shape else None
-  if query.shape[0] % mesh.shape.get("data", 1):
-    raise ValueError("KDA batch must divide evenly across the data mesh")
+  batch_axes = tuple(axis for axis in _BATCH_MESH_AXES if axis in mesh.shape)
+  batch_shards = math.prod(mesh.shape[axis] for axis in batch_axes)
+  if query.shape[0] % batch_shards:
+    raise ValueError(f"KDA batch must divide evenly across mesh axes {batch_axes} ({batch_shards} shards)")
+  batch_partition = batch_axes or None
   P = jax.sharding.PartitionSpec
-  q_spec = P(data_axis, None, "tensor", None)
-  beta_spec = P(data_axis, None, "tensor")
-  state_spec = P(data_axis, "tensor", None, None)
+  q_spec = P(batch_partition, None, "tensor", None)
+  beta_spec = P(batch_partition, None, "tensor")
+  state_spec = P(batch_partition, "tensor", None, None)
   # The FE custom call does not propagate JAX manual-axis metadata. All varying
   # tensor axes occur in both output specs, so no output replication is asserted.
   local = jax.shard_map(

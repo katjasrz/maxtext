@@ -19,12 +19,13 @@ The adapter accepts BF16 KDA compute, with key and value head dimensions of 64 o
 Optimized kernels consume one sequence per batch row. Trailing padding is
 supported. Use `packing=false`. `kda_chunk_size` controls the native JAX core.
 
-For multiple GPUs, use a named mesh with `tensor` size 1, 2, or 4 and optional
-`data` parallelism. The local KDA custom call receives independent heads split
-across the tensor axis and batch rows split across the data axis. Every shard
-holds its complete sequence and head channels. The corresponding backward call
-operates on the same local shard. Other mesh axes must have size 1. Head count
-and batch size must divide evenly across their respective axes.
+For multiple GPUs, use a named mesh covering all JAX devices. The `tensor` axis
+partitions attention heads. The head count must be divisible by the tensor axis
+size. Kimi-K3's 96 heads give 12 heads per shard with `tensor=8`. KDA partitions
+batch rows across `data`, `fsdp`, `fsdp_transpose`, and `expert`, following
+MaxText's default attention batch layout. The batch size must be divisible by
+the product of those axes' sizes. Each local forward and backward call receives
+complete sequences and head channels. Other mesh axes must have size 1.
 
 For multiple nodes, keep tensor groups within a homogeneous GPU node and use the
 `data` axis across nodes. Each Frontend invocation under `shard_map` takes
