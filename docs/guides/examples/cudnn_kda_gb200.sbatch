@@ -16,8 +16,8 @@ fi
 maxtext_dir=$(realpath "$SLURM_SUBMIT_DIR")
 shared_dir=$(realpath "$1")
 example_dir=docs/guides/examples
-git -C "$shared_dir/cudnn-frontend" apply --reverse --check --no-index \
-  "$maxtext_dir/docs/guides/patches/cudnn-fe-multinode.patch"
+printf "%s  %s\n" "8f4c2fa88f2776cbf2224def199dc76ccb87c7254b324136523e757c7f473c2e" \
+  "$shared_dir/cudnn-frontend/python/cudnn/linear_attention/jax_api.py" | sha256sum -c -
 job_name="job-$SLURM_JOB_ID"
 run_dir="/workspace/kda/$job_name"
 mkdir "$shared_dir/$job_name"
@@ -36,7 +36,7 @@ container_options=(
   --no-container-entrypoint
 )
 
-# Build the patched Frontend on one node into the shared job directory.
+# Build the exact unmodified v1.34.0 release into the shared job directory.
 srun "${container_options[@]}" --nodes=1 --ntasks=1 --nodelist="$JAX_COORDINATOR_IP" \
   --output="$shared_dir/$job_name/frontend-install.log" bash -c '
 set -euo pipefail
@@ -67,6 +67,9 @@ export JAX_DEFAULT_MATMUL_PRECISION=highest NVTE_FUSED_ATTN=0 NCCL_DEBUG=INFO
 export XDG_CACHE_HOME="$run_dir/cache" PYTHONDONTWRITEBYTECODE=1
 unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
 python3 -B - "$run_dir" "$config" <<"PY"
+import hashlib
+from importlib import metadata
+import inspect
 import json
 import os
 from pathlib import Path
@@ -93,11 +96,20 @@ from cudnn.linear_attention import jax_api
 expected_bridge = run_dir / "frontend/cudnn/linear_attention/jax_api.py"
 if Path(jax_api.__file__).resolve() != expected_bridge.resolve():
     raise RuntimeError(f"Unexpected cuDNN Frontend bridge: {jax_api.__file__}")
+bridge_sha = hashlib.sha256(expected_bridge.read_bytes()).hexdigest()
+version = metadata.version("nvidia-cudnn-frontend")
+if bridge_sha != "8f4c2fa88f2776cbf2224def199dc76ccb87c7254b324136523e757c7f473c2e" or version != "1.34.0":
+    raise RuntimeError(f"Expected pristine nvidia-cudnn-frontend 1.34.0, got {version} / {bridge_sha}")
+inspect.signature(jax_api.kimi_delta_attention).bind(
+    *([None] * 6), initial_state=None, output_final_state=True, scale=1.0,
+    use_qk_l2norm_in_kernel=False, use_beta_sigmoid_in_kernel=False, safe_gate=False, gate_domain="log",
+)
 print(f"Rank {rank}: JAX topology {topology}, Frontend {jax_api.__file__}", flush=True)
+print(f"Rank {rank}: unpatched Frontend {version}, bridge sha256={bridge_sha}", flush=True)
 
 config = json.loads(config_path.read_text())
 config.update(
-    run_name="cudnn-kda-gb200-smoke",
+    run_name="cudnn-kda-v134-release-smoke",
     base_output_directory=str(run_dir / "output"),
     jax_cache_dir=str(run_dir / "jax-cache"),
     metrics_file=str(run_dir / f"metrics-{rank}.jsonl"),
