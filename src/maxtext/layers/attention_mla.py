@@ -801,6 +801,11 @@ class MLA(Attention):
       return 1
     return self.num_kv_heads
 
+  def _kv_cache_head_dims(self) -> tuple[int, int]:
+    # The naive cache (`mla_naive_kvcache`) holds the decompressed keys and values that
+    # `mla_get_key_value` builds. Their widths are set by the MLA dims, not by `head_dim`.
+    return self.qk_nope_head_dim + self.qk_rope_head_dim, self.v_head_dim
+
   @property
   def out_head_dim(self) -> int:
     return self.v_head_dim
