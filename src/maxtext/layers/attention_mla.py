@@ -15,7 +15,7 @@
 """MLA Attention Layer."""
 
 import math
-from typing import Any, Optional, Tuple
+from typing import Any, Optional, Tuple, override
 import copy
 
 import jax
@@ -801,6 +801,7 @@ class MLA(Attention):
       return 1
     return self.num_kv_heads
 
+  @override
   def _kv_cache_head_dims(self) -> tuple[int, int]:
     # The naive cache (`mla_naive_kvcache`) holds the decompressed keys and values that
     # `mla_get_key_value` builds. Their widths are set by the MLA dims, not by `head_dim`.
