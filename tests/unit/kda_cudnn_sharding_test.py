@@ -22,7 +22,6 @@ import sys
 import types
 import unittest
 from unittest import mock
-import warnings
 
 from flax.core.spmd import logical_axis_rules
 import jax
@@ -50,6 +49,11 @@ class CuDNNKDAShardingTest(unittest.TestCase):
   def test_forward_state_and_backward_follow_the_mesh(self):
     fsdp_first = (("activation_batch_attn", ("fsdp", "data")),)
     custom_rules = (("activation_batch_attn", ("x",)), ("activation_heads", ("y",)))
+    head_rule_first = (
+        ("activation_heads", "tensor"),
+        ("activation_batch_attn", ("tensor", "data")),
+        ("activation_batch_attn", "data"),
+    )
     cases = (
         (("data", "tensor"), (2, 4), "data", "tensor", {}),
         (("expert", "tensor", "fsdp"), (2, 2, 2), ("fsdp", "expert"), "tensor", {}),
@@ -61,21 +65,34 @@ class CuDNNKDAShardingTest(unittest.TestCase):
         (("data", "fsdp", "tensor"), (2, 2, 2), ("fsdp", "data"), "tensor", {"rules": fsdp_first}),
         # Custom mesh axis names come from the logical axis rules.
         (("x", "y"), (2, 4), "x", "y", {"rules": custom_rules}),
-        # MaxEngine prefill enters its mesh with `with mesh:`, so the layer passes its mesh.
-        (("data", "tensor"), (2, 4), "data", "tensor", {"legacy_mesh_context": True}),
+        # MaxText tries a later batch rule after an earlier head rule claims tensor.
+        (("data", "tensor"), (2, 4), "data", "tensor", {"rules": head_rule_first}),
+        # An empty head rule explicitly replicates heads across tensor.
+        (("data", "tensor"), (2, 4), "data", None, {"rules": (("activation_heads", ()),), "heads": 1}),
+        # A rule mapping batch to data alone leaves FSDP replicated.
+        (
+            ("data", "fsdp", "tensor"),
+            (2, 2, 2),
+            "data",
+            "tensor",
+            {"rules": (("activation_batch_attn", "data"),)},
+        ),
         # Batch rows are replicated across an axis that would split the batch unevenly.
         (("expert", "tensor", "fsdp"), (2, 2, 2), "fsdp", "tensor", {"batch": 6}),
         # MaxEngine prefills one prompt at a time, also on data-parallel meshes.
-        (("data", "tensor"), (2, 4), None, "tensor", {"batch": 1, "legacy_mesh_context": True}),
+        (("data", "tensor"), (2, 4), None, "tensor", {"batch": 1}),
+        # Restrict execution to the active mesh even when other devices are visible.
+        (("data", "tensor"), (2, 2), "data", "tensor", {}),
+        (("tensor",), (1,), None, "tensor", {}),
     )
     for names, sizes, batch_axes, head_axes, options in cases:
       with self.subTest(mesh=dict(zip(names, sizes)), **options):
-        mesh = Mesh(np.array(jax.devices()).reshape(sizes), names)
+        mesh = Mesh(np.array(jax.devices()[-math.prod(sizes) :]).reshape(sizes), names)
         self._check_sharded_call(mesh, batch_axes, head_axes, **options)
 
-  def _check_sharded_call(self, mesh, batch_axes, head_axes, rules=None, legacy_mesh_context=False, batch=8):
+  def _check_sharded_call(self, mesh, batch_axes, head_axes, rules=None, batch=8, heads=8):
     """Checks values, gradients, local Frontend shapes, and output shardings with a fake Frontend."""
-    length, heads, dim = 3, 8, 64
+    length, dim = 3, 64
 
     def shards(axes):
       return math.prod(mesh.shape[axis] for axis in ((axes,) if isinstance(axes, str) else axes or ()))
@@ -110,23 +127,17 @@ class CuDNNKDAShardingTest(unittest.TestCase):
     frontend = types.ModuleType("cudnn.linear_attention.jax_api")
     frontend.kimi_delta_attention = fake_frontend
 
-    layer_mesh = mesh if legacy_mesh_context else None
-
     def prefill(q, step, initial_state):
-      return cudnn_chunk_kimi_delta_rule(
-          q, q, q, q, step, initial_state=initial_state, output_final_state=True, mesh=layer_mesh
-      )
+      return cudnn_chunk_kimi_delta_rule(q, q, q, q, step, initial_state=initial_state, output_final_state=True)
 
     def loss(q, step):
-      y, final_state = cudnn_chunk_kimi_delta_rule(q, q, q, q, step, mesh=layer_mesh)
+      y, final_state = cudnn_chunk_kimi_delta_rule(q, q, q, q, step)
       self.assertIsNone(final_state)
       return y.sum()
 
     with contextlib.ExitStack() as stack:
-      stack.enter_context(warnings.catch_warnings())
-      warnings.simplefilter("ignore", DeprecationWarning)  # JAX deprecates `with mesh:`; MaxEngine still uses it.
       stack.enter_context(mock.patch.dict(sys.modules, {frontend.__name__: frontend}))
-      stack.enter_context(mesh if legacy_mesh_context else jax.set_mesh(mesh))
+      stack.enter_context(jax.set_mesh(mesh))
       if rules:
         stack.enter_context(logical_axis_rules(rules))
       output, final_state = jax.jit(prefill)(query_sharded, beta_sharded, state_sharded)
@@ -156,14 +167,9 @@ class CuDNNKDAShardingTest(unittest.TestCase):
         with jax.set_mesh(mesh), self.assertRaisesRegex(error, message):
           cudnn_chunk_kimi_delta_rule(q, q, q, q, q[..., 0])
 
-  def test_requires_named_mesh_covering_all_devices(self):
+  def test_multi_device_execution_requires_named_mesh(self):
     q = jnp.zeros((2, 3, 8, 64))
     with self.assertRaisesRegex(NotImplementedError, "active named mesh"):
-      cudnn_chunk_kimi_delta_rule(q, q, q, q, q[..., 0])
-    with (
-        jax.set_mesh(Mesh(np.array(jax.devices()[:4]), ("tensor",))),
-        self.assertRaisesRegex(NotImplementedError, "mesh covering all GPUs"),
-    ):
       cudnn_chunk_kimi_delta_rule(q, q, q, q, q[..., 0])
 
 

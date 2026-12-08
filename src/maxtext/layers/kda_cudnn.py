@@ -24,35 +24,32 @@ import math
 import jax
 import jax.numpy as jnp
 
-from maxtext.utils.sharding import get_logical_axis_rules
+from maxtext.utils.sharding import get_logical_axis_rules, logical_to_spec, mesh_axes_for_dim
 
 # Logical axes of the KDA batch and head dimensions, with MaxText's default mesh
 # axes for each (base.yml logical_axis_rules).
 _BATCH_LOGICAL_AXIS = "activation_batch_attn"
 _HEADS_LOGICAL_AXIS = "activation_heads"
-_DEFAULT_MESH_AXES = {
-    _BATCH_LOGICAL_AXIS: ("data", "fsdp", "fsdp_transpose", "expert"),
-    _HEADS_LOGICAL_AXIS: ("tensor", "tensor_sequence", "autoregressive"),
-}
+_DEFAULT_BATCH_AXES = ("data", "fsdp", "fsdp_transpose", "expert")
+_DEFAULT_HEAD_AXES = ("tensor", "tensor_sequence", "autoregressive")
+_REPLICABLE_AXES = frozenset(_DEFAULT_BATCH_AXES + _DEFAULT_HEAD_AXES)
 
 
 def _rule_mesh_axes():
   """Mesh axes that may split batch rows and heads, from the active logical axis rules.
 
-  Axes named by the first activation_batch_attn and activation_heads rules come
-  first, in rule order, so activations sharded by those rules enter the shard_map
-  without a cross-device permute. Default axes that no rule names follow. An axis
-  named for both dimensions splits batch rows.
+  Use the same rule order and conflict resolution as MaxText. Only absent
+  rules get defaults, and defaults never take axes an explicit rule selected.
   """
-  rules = {}
-  for name, axes in get_logical_axis_rules() or ():
-    if name in _DEFAULT_MESH_AXES and name not in rules:
-      rules[name] = (axes,) if isinstance(axes, str) else tuple(axes or ())
-  batch = dict.fromkeys(rules.get(_BATCH_LOGICAL_AXIS, ()))
-  heads = dict.fromkeys(axis for axis in rules.get(_HEADS_LOGICAL_AXIS, ()) if axis not in batch)
-  batch.update(dict.fromkeys(axis for axis in _DEFAULT_MESH_AXES[_BATCH_LOGICAL_AXIS] if axis not in heads))
-  heads.update(dict.fromkeys(axis for axis in _DEFAULT_MESH_AXES[_HEADS_LOGICAL_AXIS] if axis not in batch))
-  return tuple(batch), tuple(heads)
+  rules = get_logical_axis_rules() or ()
+  batch, heads = logical_to_spec((_BATCH_LOGICAL_AXIS, _HEADS_LOGICAL_AXIS), rules=rules).partitions
+  batch_axes, head_axes = mesh_axes_for_dim(batch), mesh_axes_for_dim(heads)
+  rule_names = {name for name, _ in rules}
+  if _BATCH_LOGICAL_AXIS not in rule_names:
+    batch_axes = tuple(axis for axis in _DEFAULT_BATCH_AXES if axis not in head_axes)
+  if _HEADS_LOGICAL_AXIS not in rule_names:
+    head_axes = tuple(axis for axis in _DEFAULT_HEAD_AXES if axis not in batch_axes)
+  return batch_axes, head_axes
 
 
 def _batch_mesh_axes(mesh, candidates, batch):
@@ -119,7 +116,7 @@ def _local_cudnn_chunk(query, key, value, g, beta, initial_state, compute_dtype,
 
 
 def cudnn_chunk_kimi_delta_rule(
-    query, key, value, g, beta, *, initial_state=None, compute_dtype=jnp.bfloat16, output_final_state=False, mesh=None
+    query, key, value, g, beta, *, initial_state=None, compute_dtype=jnp.bfloat16, output_final_state=False
 ):
   """Run cuDNN locally, or partition independent heads and batch rows across GPUs.
 
@@ -134,30 +131,24 @@ def cudnn_chunk_kimi_delta_rule(
   autoregressive) partition heads, which must divide evenly across them, as
   MaxText already requires for the per-head KDA parameters. Mesh axes of the
   activation_batch_attn rule (by default data, FSDP, and expert axes) partition
-  batch rows; rows are replicated across those that would split the batch
-  unevenly, such as every batch axis in one-prompt prefill. Sequence/channel
-  parallelism remains unsupported.
+  batch rows. Default axis assignments apply only when the corresponding rule
+  is absent. Inputs and outputs are replicated across unused default axes and
+  batch axes that would split rows unevenly, such as in one-prompt prefill.
+  Sequence/channel parallelism remains unsupported.
 
-  The mesh comes from the active jax.set_mesh context, as in training. `mesh` is
-  used only when no such context is active: MaxEngine prefill enters its mesh with
-  `with mesh:`, which does not set the abstract mesh.
+  The caller makes its active mesh available in the JAX sharding context.
   """
   if jax.device_count() == 1:
     return _local_cudnn_chunk(query, key, value, g, beta, initial_state, compute_dtype, output_final_state)
-  context_mesh = jax.sharding.get_abstract_mesh()
-  if not context_mesh.empty:
-    mesh = context_mesh
-  if mesh is None or mesh.empty:
-    raise NotImplementedError("Multi-GPU cuDNN KDA requires an active named mesh (jax.set_mesh) or the layer's mesh")
+  mesh = jax.sharding.get_abstract_mesh()
+  if mesh.empty:
+    raise NotImplementedError("Multi-GPU cuDNN KDA requires an active named mesh")
   batch_candidates, head_candidates = _rule_mesh_axes()
   head_axes = tuple(axis for axis in head_candidates if axis in mesh.shape)
-  unsupported_axes = tuple(
-      axis for axis, size in mesh.shape.items() if size != 1 and axis not in batch_candidates and axis not in head_axes
-  )
+  supported_axes = _REPLICABLE_AXES.union(batch_candidates, head_axes)
+  unsupported_axes = tuple(axis for axis, size in mesh.shape.items() if size != 1 and axis not in supported_axes)
   if unsupported_axes:
     raise NotImplementedError(f"cuDNN KDA does not support sharding over mesh axes {unsupported_axes}")
-  if mesh.size != jax.device_count():
-    raise NotImplementedError("cuDNN KDA requires a mesh covering all GPUs")
   head_shards = math.prod(mesh.shape[axis] for axis in head_axes)
   if query.shape[2] % head_shards:
     raise ValueError(
@@ -171,8 +162,8 @@ def cudnn_chunk_kimi_delta_rule(
   state_spec = P(batch_partition, head_partition, None, None)
   # The FE custom call does not propagate JAX manual-axis metadata, so check_vma
   # is off. Outputs are partitioned like the inputs. They are asserted replicated
-  # only across axes that replicate batch rows, where every replica computes the
-  # same rows. Over those axes the transpose scales output cotangents by
+  # only across axes that replicate the inputs, where every replica computes the
+  # same result. Over those axes the transpose scales output cotangents by
   # 1/replicas and psums input cotangents, which recovers the full gradients.
   local = jax.shard_map(
       lambda q, k, v, decay, step, state: _local_cudnn_chunk(

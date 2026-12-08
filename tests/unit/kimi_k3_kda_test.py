@@ -227,8 +227,7 @@ class KimiK3KDATest(unittest.TestCase):
         rngs=nnx.Rngs(params=0),
     )
 
-  def test_layer_forwards_final_state_request_and_mesh_to_cudnn(self):
-    mesh = Mesh(np.array(jax.devices()[:1]), ("tensor",))
+  def test_layer_forwards_final_state_request_to_cudnn(self):
     layer = KimiDeltaAttention(
         hidden_size=16,
         num_heads=1,
@@ -236,7 +235,6 @@ class KimiK3KDATest(unittest.TestCase):
         compute_dtype=jnp.bfloat16,
         kda_backend="cudnn",
         rngs=nnx.Rngs(params=0),
-        mesh=mesh,
     )
     x = jnp.ones((1, 5, 16), dtype=jnp.bfloat16)
     final_state = jnp.zeros((1, 1, 64, 64), dtype=jnp.float32)
@@ -247,7 +245,6 @@ class KimiK3KDATest(unittest.TestCase):
     with mock.patch("maxtext.layers.kda_cudnn.cudnn_chunk_kimi_delta_rule", side_effect=cudnn_core) as core:
       _, _, train_state = layer(x, model_mode=MODEL_MODE_TRAIN)
       self.assertIs(core.call_args.kwargs.get("output_final_state"), False)
-      self.assertIs(core.call_args.kwargs.get("mesh"), mesh)
       self.assertIsNone(train_state)
 
       _, _, prefill_state = layer(x, model_mode=MODEL_MODE_PREFILL, output_final_state=True)
