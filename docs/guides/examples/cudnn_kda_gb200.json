@@ -88,5 +88,5 @@
   "steps": 5,
   "learning_rate_schedule_steps": 1000,
   "kda_backend": "cudnn",
-  "ici_data_parallelism": 2
+  "ici_data_parallelism": -1
 }
