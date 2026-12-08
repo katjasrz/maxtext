@@ -22,6 +22,7 @@ import sys
 import types
 import unittest
 from unittest import mock
+import warnings
 
 from flax.core.spmd import logical_axis_rules
 import jax
@@ -79,18 +80,18 @@ class CuDNNKDAShardingTest(unittest.TestCase):
         ),
         # Batch rows are replicated across an axis that would split the batch unevenly.
         (("expert", "tensor", "fsdp"), (2, 2, 2), "fsdp", "tensor", {"batch": 6}),
-        # MaxEngine prefills one prompt at a time, also on data-parallel meshes.
-        (("data", "tensor"), (2, 4), None, "tensor", {"batch": 1}),
+        # MaxEngine prefills one prompt at a time using the layer's mesh fallback.
+        (("data", "tensor"), (2, 4), None, "tensor", {"batch": 1, "legacy_mesh_context": True}),
         # Restrict execution to the active mesh even when other devices are visible.
         (("data", "tensor"), (2, 2), "data", "tensor", {}),
-        (("tensor",), (1,), None, "tensor", {}),
+        (("tensor",), (1,), None, "tensor", {"legacy_mesh_context": True}),
     )
     for names, sizes, batch_axes, head_axes, options in cases:
       with self.subTest(mesh=dict(zip(names, sizes)), **options):
         mesh = Mesh(np.array(jax.devices()[-math.prod(sizes) :]).reshape(sizes), names)
         self._check_sharded_call(mesh, batch_axes, head_axes, **options)
 
-  def _check_sharded_call(self, mesh, batch_axes, head_axes, rules=None, batch=8, heads=8):
+  def _check_sharded_call(self, mesh, batch_axes, head_axes, rules=None, batch=8, heads=8, legacy_mesh_context=False):
     """Checks values, gradients, local Frontend shapes, and output shardings with a fake Frontend."""
     length, dim = 3, 64
 
@@ -127,17 +128,24 @@ class CuDNNKDAShardingTest(unittest.TestCase):
     frontend = types.ModuleType("cudnn.linear_attention.jax_api")
     frontend.kimi_delta_attention = fake_frontend
 
+    layer_mesh = mesh if legacy_mesh_context else None
+
     def prefill(q, step, initial_state):
-      return cudnn_chunk_kimi_delta_rule(q, q, q, q, step, initial_state=initial_state, output_final_state=True)
+      return cudnn_chunk_kimi_delta_rule(
+          q, q, q, q, step, initial_state=initial_state, output_final_state=True, mesh=layer_mesh
+      )
 
     def loss(q, step):
-      y, final_state = cudnn_chunk_kimi_delta_rule(q, q, q, q, step)
+      y, final_state = cudnn_chunk_kimi_delta_rule(q, q, q, q, step, mesh=layer_mesh)
       self.assertIsNone(final_state)
       return y.sum()
 
     with contextlib.ExitStack() as stack:
       stack.enter_context(mock.patch.dict(sys.modules, {frontend.__name__: frontend}))
-      stack.enter_context(jax.set_mesh(mesh))
+      if legacy_mesh_context:
+        stack.enter_context(warnings.catch_warnings())
+        warnings.simplefilter("ignore", DeprecationWarning)
+      stack.enter_context(mesh if legacy_mesh_context else jax.set_mesh(mesh))
       if rules:
         stack.enter_context(logical_axis_rules(rules))
       output, final_state = jax.jit(prefill)(query_sharded, beta_sharded, state_sharded)

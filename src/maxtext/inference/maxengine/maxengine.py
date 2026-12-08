@@ -15,7 +15,6 @@
 """Implementation of Engine API for MaxText."""
 
 from collections import defaultdict
-from contextlib import nullcontext
 from typing import Any, Callable
 import functools
 import os.path
@@ -214,14 +213,6 @@ class MaxEngine(_BaseEngine):  # pyrefly: ignore[invalid-inheritance]
     _, cache_state, _ = nnx.split(src, nnx.Cache, ...)
     cache_dict = nnx.to_pure_dict(cache_state)
     return jax.tree.map(lambda x: jnp.zeros(x.shape, x.dtype), cache_dict)
-
-  def _kda_prefill_mesh_context(self):
-    # Prefill can be traced by an outer JIT, where jax.set_mesh is unavailable.
-    # Expose the mesh axes to KDA's shard_map while retaining the concrete
-    # sharding of the engine's inputs.
-    if jax.device_count() > 1 and getattr(self.config, "kda_backend", "jax") == "cudnn" and _has_kda_layers(self.config):
-      return jax.sharding.use_abstract_mesh(self._mesh.abstract_mesh)
-    return nullcontext()
 
   def _nnx_run_model(
       self,
@@ -710,7 +701,7 @@ class MaxEngine(_BaseEngine):  # pyrefly: ignore[invalid-inheritance]
     nnx_cache = (
         existing_prefix.cache if existing_prefix is not None else self._nnx_init_cache_dict(mode=MODEL_MODE_PREFILL)
     )
-    with self._mesh, self._kda_prefill_mesh_context(), logical_axis_rules(self.config.logical_axis_rules):
+    with self._mesh, logical_axis_rules(self.config.logical_axis_rules):
       flat_logits, new_cache_dict = self._nnx_run_model(
           params=input_params,
           cache_dict=nnx_cache,
@@ -954,7 +945,7 @@ class MaxEngine(_BaseEngine):  # pyrefly: ignore[invalid-inheritance]
     rng, new_rng = jax.random.split(rng)  # pyrefly: ignore[bad-argument-type]
     # Prefill is batch=1 (one prompt); multi-sampling only draws several first
     # tokens from the shared logits below. Mirror the _prefill_jit NNX branch.
-    with self._mesh, self._kda_prefill_mesh_context(), logical_axis_rules(self.config.logical_axis_rules):
+    with self._mesh, logical_axis_rules(self.config.logical_axis_rules):
       flat_logits, new_cache_dict = self._nnx_run_model(
           params=params,
           cache_dict=self._nnx_init_cache_dict(mode=MODEL_MODE_PREFILL),

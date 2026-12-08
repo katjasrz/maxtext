@@ -22,12 +22,13 @@ cuDNN. Optimized kernels consume one sequence per batch row. Trailing padding is
 supported. Use `packing=false`. `kda_chunk_size` controls the native JAX core.
 
 For multiple GPUs, use a named mesh. KDA reads the active mesh from the JAX
-sharding context. Training establishes it with `jax.set_mesh`, and MaxEngine
-sets the abstract mesh when tracing cuDNN KDA prefill. KDA partitions heads
-using `activation_heads` and batch rows using `activation_batch_attn`. An
-explicit empty rule leaves that dimension replicated. When a rule is absent,
-the fallback axes are `tensor`, `tensor_sequence`, and `autoregressive` for
-heads, and `data`, `fsdp`, `fsdp_transpose`, and `expert` for batch rows.
+sharding context. Training establishes it with `jax.set_mesh`. MaxEngine
+prefill uses the legacy mesh context, so KDA uses the mesh supplied by the
+layer in that case. KDA partitions heads using `activation_heads` and batch
+rows using `activation_batch_attn`. An explicit empty rule leaves that
+dimension replicated. When a rule is absent, the fallback axes are `tensor`,
+`tensor_sequence`, and `autoregressive` for heads, and `data`, `fsdp`,
+`fsdp_transpose`, and `expert` for batch rows.
 The head count must divide evenly across the head axes, as MaxText already
 requires for the per-head KDA parameters with either backend. Kimi-K3's 96 heads
 give 12 heads per GPU with `tensor=8`. On eight GPUs, the example's 12-head proxy

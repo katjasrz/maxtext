@@ -160,7 +160,7 @@ class KimiK3DecoderLayer(nnx.Module):
     )
 
     if is_linear_attn:
-      self.self_attention = attention_kda.KimiDeltaAttention(config=config, rngs=rngs)
+      self.self_attention = attention_kda.KimiDeltaAttention(config=config, rngs=rngs, mesh=mesh)
     else:
       self.self_attention = attention_mla.MLA(
           config=self.config,

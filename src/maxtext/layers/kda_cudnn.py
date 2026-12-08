@@ -116,7 +116,7 @@ def _local_cudnn_chunk(query, key, value, g, beta, initial_state, compute_dtype,
 
 
 def cudnn_chunk_kimi_delta_rule(
-    query, key, value, g, beta, *, initial_state=None, compute_dtype=jnp.bfloat16, output_final_state=False
+    query, key, value, g, beta, *, initial_state=None, compute_dtype=jnp.bfloat16, output_final_state=False, mesh=None
 ):
   """Run cuDNN locally, or partition independent heads and batch rows across GPUs.
 
@@ -136,13 +136,17 @@ def cudnn_chunk_kimi_delta_rule(
   batch axes that would split rows unevenly, such as in one-prompt prefill.
   Sequence/channel parallelism remains unsupported.
 
-  The caller makes its active mesh available in the JAX sharding context.
+  The mesh comes from the active JAX sharding context, as in training. The
+  layer's mesh is a fallback for callers such as MaxEngine prefill that use
+  the legacy mesh context, which does not set the abstract mesh.
   """
   if jax.device_count() == 1:
     return _local_cudnn_chunk(query, key, value, g, beta, initial_state, compute_dtype, output_final_state)
-  mesh = jax.sharding.get_abstract_mesh()
-  if mesh.empty:
-    raise NotImplementedError("Multi-GPU cuDNN KDA requires an active named mesh")
+  context_mesh = jax.sharding.get_abstract_mesh()
+  if not context_mesh.empty:
+    mesh = context_mesh
+  if mesh is None or mesh.empty:
+    raise NotImplementedError("Multi-GPU cuDNN KDA requires an active named mesh (jax.set_mesh) or the layer's mesh")
   batch_candidates, head_candidates = _rule_mesh_axes()
   head_axes = tuple(axis for axis in head_candidates if axis in mesh.shape)
   supported_axes = _REPLICABLE_AXES.union(batch_candidates, head_axes)
