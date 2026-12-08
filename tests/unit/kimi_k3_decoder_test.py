@@ -48,7 +48,6 @@ from maxtext.common.common_types import (
     MODEL_MODE_TRAIN,
 )
 from maxtext.configs import pyconfig
-from maxtext.inference.maxengine import maxengine
 from maxtext.layers import attention_mla, nnx_decoders
 from maxtext.models import kimi_k3
 from maxtext.utils import model_creation_utils
@@ -270,33 +269,6 @@ class KimiK3DecoderGuardTest(unittest.TestCase):
       kimi_k3.KimiK3DecoderLayer(  # pylint: disable=missing-kwoa
           config=cfg, model_mode=MODEL_MODE_TRAIN, mesh=None, rngs=nnx.Rngs(0)
       )
-
-  def test_packed_prefill_is_rejected(self):
-    """KDA ignores segment ids, so MaxEngine must not pack several prompts into one prefill."""
-    engine = maxengine.MaxEngine(_toy_config(), jax.devices())
-    prompt_len = _SEQ_LEN // 4  # two prompts fill max_prefill_predict_length
-    with self.assertRaisesRegex(NotImplementedError, "segment ids"):
-      engine.prefill_concat(
-          params=None,
-          padded_tokens=jnp.arange(1, 2 * prompt_len + 1, dtype=jnp.int32),
-          decoder_positions=jnp.tile(jnp.arange(prompt_len), 2),
-          decoder_segment_ids=jnp.repeat(jnp.array([1, 2]), prompt_len),
-          start_pos=jnp.array([0, prompt_len]),
-          true_lengths=jnp.array([prompt_len, prompt_len]),
-          num_prompts=2,
-      )
-
-  def test_packed_prefill_guard_requires_kda_layers(self):
-    has_kda_layers = maxengine._has_kda_layers  # pylint: disable=protected-access
-
-    def config(decoder_block, full_attn_layers):
-      return types.SimpleNamespace(
-          decoder_block=decoder_block, num_decoder_layers=2, full_attn_layers=full_attn_layers, first_num_dense_layers=1
-      )
-
-    self.assertTrue(has_kda_layers(config(DecoderBlockType.KIMI_LINEAR, [1])))
-    self.assertFalse(has_kda_layers(config(DecoderBlockType.KIMI_LINEAR, [0, 1])))  # MLA only
-    self.assertFalse(has_kda_layers(config(DecoderBlockType.LLAMA2, [])))
 
 
 class KimiK3DecoderTest(unittest.TestCase):

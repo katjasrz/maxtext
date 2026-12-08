@@ -3,10 +3,10 @@
 Kimi-K3 uses native JAX Kimi Delta Attention (KDA) by default. On supported
 Blackwell GPUs, set `kda_backend=cudnn kda_compute_dtype=bfloat16` to use cuDNN
 Frontend for training and prefill. The KDA layer keeps its native JAX
-single-token autoregressive path. Full-model autoregressive decoding on
-this branch still requires recurrent and convolution state caching. Until then,
-MaxEngine prefills one whole prompt per call with either backend. Packed batch
-prefill raises `NotImplementedError`, and chunked prefill is not supported.
+single-token autoregressive path. Full-model autoregressive decoding and chunked
+prefill still require recurrent and convolution state caching. Use one whole
+prompt per prefill call with either backend because KDA state carries across
+packed prompts. For offline inference, set `enable_batch_prefill=False`.
 
 Use a CUDA environment with cuDNN Frontend exposing
 `cudnn.linear_attention.jax_api.kimi_delta_attention`. The two-node GB200 smoke
@@ -33,11 +33,10 @@ The head count must divide evenly across the head axes, as MaxText already
 requires for the per-head KDA parameters with either backend. Kimi-K3's 96 heads
 give 12 heads per GPU with `tensor=8`. On eight GPUs, the example's 12-head proxy
 supports `ici_tensor_parallelism` of 1, 2, or 4. KDA skips a batch axis that
-would split the batch unevenly and replicates batch rows across it. MaxEngine
-prefill processes one prompt at a time, so on data- or expert-parallel meshes
-every replica runs the whole prompt for its heads. Each local forward and
-backward call receives complete sequences and head channels. Other mesh axes,
-such as `context` and `stage`, must have size 1.
+would split the batch unevenly and replicates batch rows across it. With
+one-prompt prefill, every data- or expert-parallel replica runs the whole prompt
+for its heads. Each local forward and backward call receives complete sequences
+and head channels. Other mesh axes, such as `context` and `stage`, must have size 1.
 
 Each GPU computes its own heads and batch rows, so head and batch axes may span
 nodes, for example `tensor=8` across two GB200 nodes. The Frontend compiles its
